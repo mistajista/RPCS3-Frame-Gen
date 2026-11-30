@@ -21,12 +21,14 @@ Open `results/compare_*.png`. The top row shows the real frame, the interpolated
 
 ## With your own footage
 
-Put a folder of consecutive 60fps PNG frames in place of `test_clip`, for example from a 60fps-patched game recorded with OBS:
+Record a 60fps-patched game with OBS, then:
 
 ```
-ffmpeg -i capture.mkv -vf mpdecimate -vsync vfr my_clip/%05d.png
+python extract_frames.py capture.mkv --out my_clip
 python framegen.py eval my_clip --out my_results
 ```
+
+`extract_frames.py` drops repeated frames (which you'll get when the emulator runs below 60fps), detects missed frames and splits the clip at them. No ffmpeg is needed. See [the MotorStorm capture guide](../docs/capturing-motorstorm-pacific-rift.md) for recommended settings.
 
 To interpolate a single pair: `python framegen.py interp a.png b.png --out mid.png`
 

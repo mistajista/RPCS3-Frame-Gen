@@ -260,16 +260,25 @@ def cmd_interp(args):
 
 
 def cmd_eval(args):
-    files = sorted(glob.glob(os.path.join(args.frames, "*.png")))
-    if len(files) < 3:
-        sys.exit("need at least 3 PNG frames")
+    # a folder of PNGs, or a folder of segment folders (from extract_frames.py)
+    seg_dirs = sorted(d for d in glob.glob(os.path.join(args.frames, "*"))
+                      if os.path.isdir(d)) or [args.frames]
+    triplets = []        # (frame A, real middle frame, frame B, name)
+    for sd in seg_dirs:
+        files = sorted(glob.glob(os.path.join(sd, "*.png")))
+        tag = os.path.basename(sd) if len(seg_dirs) > 1 else ""
+        for i in range(0, len(files) - 2, 2):
+            name = f"{tag}_{i + 1:05d}" if tag else f"{i + 1:05d}"
+            triplets.append((files[i], files[i + 1], files[i + 2], name))
+    if not triplets:
+        sys.exit("need at least 3 consecutive PNG frames")
     os.makedirs(args.out, exist_ok=True)
     ip = Interpolator(args.flow_scale, args.preset, debug=True)
 
     rows = []
     times = []
-    for k, i in enumerate(range(0, len(files) - 2, 2)):
-        a, gt, b = load(files[i]), load(files[i + 1]), load(files[i + 2])
+    for k, (fa, fgt, fb, name) in enumerate(triplets):
+        a, gt, b = load(fa), load(fgt), load(fb)
         t0 = time.perf_counter()
         ours = ip.interpolate(a, b)
         times.append(time.perf_counter() - t0)
@@ -292,8 +301,7 @@ def cmd_eval(args):
                 s = 2400 / sheet.shape[1]
                 sheet = cv2.resize(sheet, None, fx=s, fy=s,
                                    interpolation=cv2.INTER_AREA)
-            cv2.imwrite(os.path.join(args.out, f"compare_{i + 1:05d}.png"),
-                        sheet)
+            cv2.imwrite(os.path.join(args.out, f"compare_{name}.png"), sheet)
 
     r = np.array(rows)
     print(f"\nscored {len(rows)} generated frames against real frames\n")
@@ -301,8 +309,9 @@ def cmd_eval(args):
     for name, j in (("repeat frame (no FG)", 0), ("naive 50/50 blend", 2),
                     ("this interpolator", 4)):
         print(f"{name:<22}{r[:, j].mean():>10.2f}{r[:, j + 1].mean():>8.4f}")
-    print(f"\nworst frame PSNR: {r[:, 4].min():.2f} dB "
-          f"(frame {2 * int(r[:, 4].argmin()) + 1})")
+    worst = np.argsort(r[:, 4])[:3]
+    print("\nworst frames: " + ", ".join(
+        f"{triplets[j][3]} ({r[j, 4]:.1f} dB)" for j in worst))
     print(f"avg time: {np.mean(times) * 1000:.0f} ms/frame on CPU "
           f"(the GPU version will be ~100x faster)")
     print(f"comparison sheets in {args.out}/")

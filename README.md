@@ -31,6 +31,10 @@ External tools only see the finished image. Inside RPCS3 we can get:
 
 Downscale → bidirectional optical flow → forward/backward consistency check → warp both frames to the midpoint → confidence-weighted blend, falling back to a plain cross-fade where neither frame is trusted.
 
+## First target game
+
+**MotorStorm: Pacific Rift.** It has fast motion, heavy particles (mud, dust, water), a busy HUD, and a 60fps patch we can use for reference frames. See [docs/capturing-motorstorm-pacific-rift.md](docs/capturing-motorstorm-pacific-rift.md).
+
 ## Testing method
 
 Use 60fps footage (60fps-patched games, research datasets, or the built-in synthetic clip). Drop every other frame, regenerate the dropped frames, and compare them with the real ones using PSNR and SSIM.
