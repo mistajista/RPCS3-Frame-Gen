@@ -18,12 +18,23 @@ Pipeline (for two real frames A and B, producing the frame halfway between):
                                     where neither is, fall back to a plain
                                     blend rather than a smeared guess
 
+Optional depth-aware mode (when a depth map is available for A and B):
+  4b. Instead of guessing the midpoint motion, push every pixel of A (and
+      of B) forward to where it will be at time t ("forward splatting").
+      Where two pixels land on the same spot, the CLOSER one wins, like a
+      GPU depth test. Spots that nothing lands on are areas that A cannot
+      see at time t (they were hidden behind something), so we take them
+      from B only, and vice versa. This is what removes the bright ring
+      around moving objects.
+
 Commands:
   synth   make a synthetic 60fps test clip (panning camera, moving
-          occluder, static HUD) so you can test with no game footage
+          occluder, static HUD) so you can test with no game footage.
+          Also writes a depth map per frame into <clip>/depth/
   interp  interpolate between two images
   eval    take a 60fps frame folder, drop every other frame, rebuild the
-          dropped frames, and score them against the real ones
+          dropped frames, and score them against the real ones. If the
+          clip has depth maps, scores both colour-only and depth-aware
 
 Requires: python 3.9+, numpy, opencv-python  (pip install numpy opencv-python)
 """
@@ -97,9 +108,186 @@ class Interpolator:
         tol = self.consistency_px + 0.05 * mag
         return np.clip(1.0 - (err / tol - 1.0), 0.0, 1.0).astype(np.float32)
 
+    # -- stage 4b: depth-aware forward splatting ---------------------------
+    @staticmethod
+    def _splat(flow, depth, conf, t, gx, gy):
+        """Push each source pixel to x + t*flow. Closest pixel wins.
+
+        Returns, on the time-t grid: the flow of the winning source pixel,
+        its depth, its confidence, and a mask of spots something landed on.
+        """
+        h, w = depth.shape
+        tx = np.rint(gx + t * flow[..., 0]).astype(np.int64).ravel()
+        ty = np.rint(gy + t * flow[..., 1]).astype(np.int64).ravel()
+        inside = (tx >= 0) & (tx < w) & (ty >= 0) & (ty < h)
+        src = np.flatnonzero(inside)
+        dst = ty[src] * w + tx[src]
+        # sort by destination, then by depth: the first entry for each
+        # destination is the closest pixel (this is the "depth test")
+        order = np.lexsort((depth.ravel()[src], dst))
+        dst_sorted = dst[order]
+        first = np.ones(len(order), bool)
+        first[1:] = dst_sorted[1:] != dst_sorted[:-1]
+        win_src, win_dst = src[order[first]], dst_sorted[first]
+
+        f_out = np.zeros((h * w, 2), np.float32)
+        z_out = np.full(h * w, np.inf, np.float32)
+        c_out = np.zeros(h * w, np.float32)
+        f_out[win_dst] = flow.reshape(-1, 2)[win_src]
+        z_out[win_dst] = depth.ravel()[win_src]
+        c_out[win_dst] = conf.ravel()[win_src]
+        hit = np.zeros(h * w, bool)
+        hit[win_dst] = True
+        return (f_out.reshape(h, w, 2), z_out.reshape(h, w),
+                c_out.reshape(h, w), hit.reshape(h, w))
+
+    @staticmethod
+    def _fill_holes(flow, z, hit, max_iter=64):
+        """Fill spots nothing landed on, growing in from the FARTHEST
+        neighbour. Holes are almost always background that was just
+        uncovered, so background motion is the right guess there."""
+        h, w = z.shape
+        flow, z, known = flow.copy(), z.copy(), hit.copy()
+        holes = np.flatnonzero(~known)
+        offs = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1),
+                (1, -1), (1, 0), (1, 1)]
+        zf, ff, kf = z.ravel(), flow.reshape(-1, 2), known.ravel()
+        for _ in range(max_iter):
+            if holes.size == 0:
+                break
+            hy, hx = np.divmod(holes, w)
+            best_z = np.full(holes.size, -np.inf, np.float32)
+            best_i = np.full(holes.size, -1, np.int64)
+            for dy, dx in offs:
+                ny, nx = hy + dy, hx + dx
+                ok = (ny >= 0) & (ny < h) & (nx >= 0) & (nx < w)
+                ni = np.where(ok, ny * w + nx, 0)
+                ok &= kf[ni]
+                better = ok & (zf[ni] > best_z)
+                best_z[better] = zf[ni][better]
+                best_i[better] = ni[better]
+            got = best_i >= 0
+            zf[holes[got]] = best_z[got]
+            ff[holes[got]] = ff[best_i[got]]
+            kf[holes[got]] = True
+            holes = holes[~got]
+        return flow, z
+
+    def _towards_t(self, src, depth, flow, conf, t, gx, gy):
+        """Warp one real frame to time t using depth-aware splatting.
+
+        Returns the warped image and a per-pixel weight (0 = this frame
+        can't see this spot at time t, 1 = fully trusted)."""
+        f_s, z_s, c_s, hit = self._splat(flow, depth, conf, t, gx, gy)
+        # single-pixel cracks appear where motion stretches the image;
+        # those are not real holes, so close them before deciding
+        # visibility
+        visible = cv2.morphologyEx(hit.astype(np.uint8), cv2.MORPH_CLOSE,
+                                   np.ones((3, 3), np.uint8))
+        f_s, z_s = self._fill_holes(f_s, z_s, hit)
+        c_s = cv2.dilate(c_s, np.ones((3, 3), np.uint8))
+        back = -t * f_s                      # time-t pixel -> source pixel
+        warped = self._warp(src, gx, gy, back).astype(np.float32)
+        # depth check: did we sample the surface we expected? If the depth
+        # we fetch differs a lot from the depth that won the splat, we
+        # sampled across an object edge (blurry flow) -> distrust it
+        z_fetch = self._warp(depth, gx, gy, back)
+        z_err = np.abs(z_fetch - z_s) / (np.abs(z_s) + 1e-3)
+        z_ok = np.clip(1.0 - (z_err - 0.05) / 0.10, 0.0, 1.0)
+        weight = visible.astype(np.float32) * c_s * z_ok
+        return warped, weight
+
+    def _depth_guided_flow(self, ag, bg, da, db, f_col, gx, gy):
+        """Improve colour-only motion using depth as a second opinion.
+
+        Objects usually stand out far more clearly in the depth map than in
+        colour (a car against a muddy hill can look alike, but its depth is
+        totally different). So we also estimate motion on the depth maps,
+        then for each pixel keep whichever of the two motion estimates
+        lines up both colour AND depth better."""
+        lo = min(float(da.min()), float(db.min()))
+        hi = max(float(da.max()), float(db.max()))
+        k = 255.0 / max(hi - lo, 1e-6)
+        da8 = np.clip((da - lo) * k, 0, 255).astype(np.uint8)
+        db8 = np.clip((db - lo) * k, 0, 255).astype(np.uint8)
+        f_dep = self._flow(da8, db8)
+
+        def cost(f):
+            # how badly does B, moved back along f, match A? (colour + depth)
+            c = np.abs(ag.astype(np.float32) -
+                       self._warp(bg, gx, gy, f).astype(np.float32))
+            d = np.abs(da8.astype(np.float32) -
+                       self._warp(db8, gx, gy, f).astype(np.float32))
+            # colour is noisy so we average it over a small window; depth
+            # is clean, so we keep it sharp to respect object outlines
+            return cv2.blur(c, (9, 9)) + 4.0 * cv2.blur(d, (3, 3))
+
+        use_dep = cost(f_dep) < cost(f_col)
+        # tidy the choice so it follows objects, not noise
+        use_dep = cv2.medianBlur(use_dep.astype(np.uint8) * 255, 5) > 127
+        return np.where(use_dep[..., None], f_dep, f_col).astype(np.float32)
+
+    @staticmethod
+    def _fill_from_same_depth(flow, depth, conf, bins=12, sigma=12.0):
+        """Replace motion at unreliable pixels with the motion of nearby
+        reliable pixels at a similar depth.
+
+        Motion estimators smear an object's motion onto the background
+        around it. Pixels that are about to be hidden can't be checked
+        against the other frame at all. Both get fixed by borrowing motion
+        from neighbours on the same surface, which depth tells us."""
+        z = np.log(np.maximum(depth, 1e-4))
+        lo, hi = float(z.min()), float(z.max())
+        idx = np.clip(((z - lo) / max(hi - lo, 1e-6) * bins).astype(int),
+                      0, bins - 1)
+        rel = (conf > 0.5).astype(np.float32)
+        out = flow.copy()
+        bad = conf <= 0.5
+        for k in range(bins):
+            in_bin = idx == k
+            todo = in_bin & bad
+            if not todo.any():
+                continue
+            # neighbouring bins count too, so a sloped surface stays joined
+            near = (np.abs(idx - k) <= 1).astype(np.float32) * rel
+            wsum = cv2.GaussianBlur(near, (0, 0), sigma)
+            fx = cv2.GaussianBlur(flow[..., 0] * near, (0, 0), sigma)
+            fy = cv2.GaussianBlur(flow[..., 1] * near, (0, 0), sigma)
+            ok = todo & (wsum > 1e-3)
+            out[ok, 0] = fx[ok] / wsum[ok]
+            out[ok, 1] = fy[ok] / wsum[ok]
+        return out
+
+    def _covered(self, d_src, d_dst, flow, gx, gy):
+        """1 where the pixel is hidden by something closer in the other
+        frame, 0 where it isn't."""
+        z_there = self._warp(d_dst, gx, gy, flow)
+        gap = (d_src - z_there) / (d_src + 1e-3)
+        return np.clip((gap - 0.05) / 0.10, 0.0, 1.0).astype(np.float32)
+
+    def _interpolate_depth(self, a, b, da, db, f_ab, f_ba, c_a, c_b, t,
+                           gx, gy):
+        a_w, w_a = self._towards_t(a, da, f_ab, c_a, t, gx, gy)
+        b_w, w_b = self._towards_t(b, db, f_ba, c_b, 1 - t, gx, gy)
+        # soften the seams between "from A" and "from B" regions
+        w_a = cv2.GaussianBlur(w_a, (0, 0), 1.0)
+        w_b = cv2.GaussianBlur(w_b, (0, 0), 1.0)
+        wa = (1 - t) * w_a + 1e-3
+        wb = t * w_b + 1e-3
+        warped = (a_w * wa[..., None] + b_w * wb[..., None]) / \
+                 (wa + wb)[..., None]
+        trust = np.clip(np.maximum(w_a, w_b), 0, 1)
+        trust = cv2.GaussianBlur(trust, (0, 0), 2.0)[..., None]
+        plain = (1 - t) * a.astype(np.float32) + t * b.astype(np.float32)
+        return trust * warped + (1 - trust) * plain, trust[..., 0]
+
     # -- full pipeline -----------------------------------------------------
-    def interpolate(self, a, b, t=0.5):
-        """Return the frame at time t (0=a, 1=b). a, b: HxWx3 uint8 BGR."""
+    def interpolate(self, a, b, t=0.5, depth_a=None, depth_b=None):
+        """Return the frame at time t (0=a, 1=b). a, b: HxWx3 uint8 BGR.
+
+        depth_a, depth_b: optional HxW float depth maps for a and b
+        (smaller = closer to the camera). Without them we use the
+        colour-only path."""
         h, w = a.shape[:2]
         gx, gy = np.meshgrid(np.arange(w, dtype=np.float32),
                              np.arange(h, dtype=np.float32))
@@ -108,6 +296,31 @@ class Interpolator:
 
         f_ab = self._flow(ag, bg)
         f_ba = self._flow(bg, ag)
+
+        if depth_a is not None and depth_b is not None:
+            da = depth_a.astype(np.float32)
+            db = depth_b.astype(np.float32)
+            f_ab = self._depth_guided_flow(ag, bg, da, db, f_ab, gx, gy)
+            f_ba = self._depth_guided_flow(bg, ag, db, da, f_ba, gx, gy)
+            c_a = self._consistency(f_ab, f_ba, gx, gy)
+            c_b = self._consistency(f_ba, f_ab, gx, gy)
+            f_ab = self._fill_from_same_depth(f_ab, da, c_a)
+            f_ba = self._fill_from_same_depth(f_ba, db, c_b)
+            c_a = self._consistency(f_ab, f_ba, gx, gy)
+            c_b = self._consistency(f_ba, f_ab, gx, gy)
+            # Forward and backward motion also disagree for pixels that get
+            # covered up (e.g. background the car is about to drive over).
+            # That isn't a bad match, and depth can tell the two apart:
+            # if the spot we move to is clearly CLOSER in the other frame,
+            # something moved in front of us. The depth test in the
+            # splatting step handles those pixels, so keep trusting them.
+            c_a = np.maximum(c_a, self._covered(da, db, f_ab, gx, gy))
+            c_b = np.maximum(c_b, self._covered(db, da, f_ba, gx, gy))
+            out, trust = self._interpolate_depth(
+                a, b, da, db, f_ab, f_ba, c_a, c_b, t, gx, gy)
+            if self.debug:
+                self.last_debug = {"flow_ab": f_ab, "trust": trust}
+            return np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
         c_a = self._consistency(f_ab, f_ba, gx, gy)
         c_b = self._consistency(f_ba, f_ab, gx, gy)
@@ -208,19 +421,49 @@ def make_texture(h, w, seed):
     return tex.astype(np.uint8)
 
 
+DEPTH_DIR = "depth"     # depth maps live in <clip>/depth/<same name>.png
+
+
+def save_depth(path, depth):
+    """Save depth (0 = at the camera, 1 = far away) as a 16-bit PNG."""
+    cv2.imwrite(path, np.clip(depth * 65535 + 0.5, 0, 65535).astype(np.uint16))
+
+
+def load_depth(path):
+    """Load a depth map saved by save_depth, or None if it doesn't exist."""
+    if not os.path.exists(path):
+        return None
+    d = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    if d is None:
+        return None
+    if d.ndim == 3:
+        d = d[..., 0]
+    scale = 65535.0 if d.dtype == np.uint16 else 255.0
+    return d.astype(np.float32) / scale
+
+
 def cmd_synth(args):
     os.makedirs(args.out, exist_ok=True)
+    os.makedirs(os.path.join(args.out, DEPTH_DIR), exist_ok=True)
     w, h, n = args.width, args.height, args.frames
     pan = args.pan                     # px per 60fps frame
     bg = make_texture(h + 200, w + pan * n + 200, 1)
+    # background depth: far away, gently sloping (like terrain)
+    bh, bw = bg.shape[:2]
+    by, bx = np.mgrid[0:bh, 0:bw].astype(np.float32)
+    bg_depth = 0.75 + 0.15 * (by / bh) + 0.05 * np.sin(bx / 150)
     fg = make_texture(180, 180, 2)
     yy, xx = np.mgrid[0:180, 0:180]
     disk = ((xx - 90) ** 2 + (yy - 90) ** 2) < 85 ** 2
+    # the disc is much closer to the camera, slightly domed
+    fg_depth = (0.25 + 0.05 * ((xx - 90) ** 2 + (yy - 90) ** 2) / 85 ** 2
+                ).astype(np.float32)
     for i in range(n):
         # camera pans right with a gentle vertical bob
         ox = int(pan * i)
         oy = int(100 + 30 * np.sin(i / 12))
         frame = bg[oy:oy + h, ox:ox + w].copy()
+        depth = bg_depth[oy:oy + h, ox:ox + w].copy()
         # foreground disk moves left, faster than the background
         cx = int(w * 0.85 - 2.2 * pan * i) % (w + 180) - 180
         cy = int(h * 0.45 + 60 * np.sin(i / 8))
@@ -229,14 +472,19 @@ def cmd_synth(args):
         if x1 > x0 and y1 > y0:
             sub = disk[y0 - cy:y1 - cy, x0 - cx:x1 - cx]
             frame[y0:y1, x0:x1][sub] = fg[y0 - cy:y1 - cy, x0 - cx:x1 - cx][sub]
+            depth[y0:y1, x0:x1][sub] = fg_depth[y0 - cy:y1 - cy,
+                                                x0 - cx:x1 - cx][sub]
+        # (the HUD is drawn without depth, as in most games, so it is not
+        # in the depth map)
         # static HUD (the classic frame-gen problem area)
         cv2.rectangle(frame, (20, h - 70), (330, h - 20), (20, 20, 20), -1)
         cv2.putText(frame, f"HP 100   AMMO {30 - i // 10:02d}",
                     (34, h - 37), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
                     (255, 255, 255), 2, cv2.LINE_AA)
         cv2.imwrite(os.path.join(args.out, f"{i:05d}.png"), frame)
-    print(f"wrote {n} frames to {args.out}  ({pan}px/frame at 60fps = "
-          f"{2 * pan}px per 30fps step)")
+        save_depth(os.path.join(args.out, DEPTH_DIR, f"{i:05d}.png"), depth)
+    print(f"wrote {n} frames (+ depth maps) to {args.out}  ({pan}px/frame "
+          f"at 60fps = {2 * pan}px per 30fps step)")
 
 
 # --------------------------------------------------------------------------
@@ -252,17 +500,44 @@ def load(path):
 
 def cmd_interp(args):
     a, b = load(args.a), load(args.b)
+    da = db = None
+    if args.depth_a or args.depth_b:
+        if not (args.depth_a and args.depth_b):
+            sys.exit("give both --depth-a and --depth-b, or neither")
+        da, db = load_depth(args.depth_a), load_depth(args.depth_b)
+        if da is None or db is None:
+            sys.exit("could not read the depth maps")
     ip = Interpolator(args.flow_scale, args.preset)
     t0 = time.perf_counter()
-    out = ip.interpolate(a, b, args.t)
+    out = ip.interpolate(a, b, args.t, depth_a=da, depth_b=db)
     print(f"done in {(time.perf_counter() - t0) * 1000:.0f} ms (CPU prototype)")
     cv2.imwrite(args.out, out)
+
+
+def edge_mask(depth, radius=24):
+    """Pixels near a depth edge (an object outline). This is where
+    occlusion errors live, so we score it separately."""
+    gx = cv2.Sobel(depth, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(depth, cv2.CV_32F, 0, 1, ksize=3)
+    edges = (np.hypot(gx, gy) > 0.2).astype(np.uint8)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                  (2 * radius + 1, 2 * radius + 1))
+    return cv2.dilate(edges, k).astype(bool)
+
+
+def psnr_masked(x, y, mask):
+    if not mask.any():
+        return np.nan
+    d = x.astype(np.float64)[mask] - y.astype(np.float64)[mask]
+    mse = np.mean(d ** 2)
+    return 99.0 if mse == 0 else 10 * np.log10(255.0 ** 2 / mse)
 
 
 def cmd_eval(args):
     # a folder of PNGs, or a folder of segment folders (from extract_frames.py)
     seg_dirs = sorted(d for d in glob.glob(os.path.join(args.frames, "*"))
-                      if os.path.isdir(d)) or [args.frames]
+                      if os.path.isdir(d)
+                      and os.path.basename(d) != DEPTH_DIR) or [args.frames]
     triplets = []        # (frame A, real middle frame, frame B, name)
     for sd in seg_dirs:
         files = sorted(glob.glob(os.path.join(sd, "*.png")))
@@ -275,27 +550,61 @@ def cmd_eval(args):
     os.makedirs(args.out, exist_ok=True)
     ip = Interpolator(args.flow_scale, args.preset, debug=True)
 
-    rows = []
-    times = []
+    def depth_for(path):
+        if args.no_depth:
+            return None
+        d, f = os.path.split(path)
+        return load_depth(os.path.join(d, DEPTH_DIR, f))
+
+    rows = []            # per frame: PSNR/SSIM for each method, edge PSNR
+    times_c, times_d = [], []
+    have_depth = False
+    nan = float("nan")
     for k, (fa, fgt, fb, name) in enumerate(triplets):
         a, gt, b = load(fa), load(fgt), load(fb)
-        t0 = time.perf_counter()
-        ours = ip.interpolate(a, b)
-        times.append(time.perf_counter() - t0)
+        da, dgt, db = depth_for(fa), depth_for(fgt), depth_for(fb)
         blend = ((a.astype(np.uint16) + b) // 2).astype(np.uint8)
-        rows.append((psnr(a, gt), ssim(a, gt),          # no frame gen
-                     psnr(blend, gt), ssim(blend, gt),  # naive blend
-                     psnr(ours, gt), ssim(ours, gt)))   # ours
+
+        t0 = time.perf_counter()
+        col = ip.interpolate(a, b)
+        times_c.append(time.perf_counter() - t0)
+        dbg_c = ip.last_debug
+        row = [psnr(a, gt), ssim(a, gt), psnr(blend, gt), ssim(blend, gt),
+               psnr(col, gt), ssim(col, gt), nan, nan, nan, nan]
+        dep, dbg_d = None, None
+        if da is not None and db is not None:
+            have_depth = True
+            t0 = time.perf_counter()
+            dep = ip.interpolate(a, b, depth_a=da, depth_b=db)
+            times_d.append(time.perf_counter() - t0)
+            dbg_d = ip.last_debug
+            row[6:8] = [psnr(dep, gt), ssim(dep, gt)]
+            if dgt is not None:
+                m = edge_mask(dgt)
+                row[8:10] = [psnr_masked(col, gt, m), psnr_masked(dep, gt, m)]
+        rows.append(row)
+
         if k % args.save_every == 0:
-            d = ip.last_debug
-            top = np.hstack([label(gt, "real (ground truth)"),
-                             label(ours, "interpolated"),
-                             label(blend, "naive 50/50 blend")])
-            bot = np.hstack([label(error_map(ours, gt), "our error x4"),
-                             label(flow_to_color(d["flow_ab"]), "motion A->B"),
-                             label(cv2.cvtColor((d["trust"] * 255).astype(
-                                 np.uint8), cv2.COLOR_GRAY2BGR),
-                                 "confidence (white = trusted)")])
+            best, dbg = (dep, dbg_d) if dep is not None else (col, dbg_c)
+            conf = cv2.cvtColor((dbg["trust"] * 255).astype(np.uint8),
+                                cv2.COLOR_GRAY2BGR)
+            if dep is not None:
+                top = np.hstack([label(gt, "real (ground truth)"),
+                                 label(dep, "interpolated, with depth"),
+                                 label(col, "interpolated, colour only")])
+                bot = np.hstack([label(error_map(dep, gt),
+                                       "error x4, with depth"),
+                                 label(error_map(col, gt),
+                                       "error x4, colour only"),
+                                 label(conf, "confidence (white = trusted)")])
+            else:
+                top = np.hstack([label(gt, "real (ground truth)"),
+                                 label(col, "interpolated"),
+                                 label(blend, "naive 50/50 blend")])
+                bot = np.hstack([label(error_map(col, gt), "our error x4"),
+                                 label(flow_to_color(dbg["flow_ab"]),
+                                       "motion A->B"),
+                                 label(conf, "confidence (white = trusted)")])
             sheet = np.vstack([top, bot])
             if sheet.shape[1] > 2400:
                 s = 2400 / sheet.shape[1]
@@ -303,17 +612,28 @@ def cmd_eval(args):
                                    interpolation=cv2.INTER_AREA)
             cv2.imwrite(os.path.join(args.out, f"compare_{name}.png"), sheet)
 
-    r = np.array(rows)
+    r = np.array(rows, dtype=np.float64)
     print(f"\nscored {len(rows)} generated frames against real frames\n")
-    print(f"{'method':<22}{'PSNR (dB)':>10}{'SSIM':>8}")
-    for name, j in (("repeat frame (no FG)", 0), ("naive 50/50 blend", 2),
-                    ("this interpolator", 4)):
-        print(f"{name:<22}{r[:, j].mean():>10.2f}{r[:, j + 1].mean():>8.4f}")
-    worst = np.argsort(r[:, 4])[:3]
+    print(f"{'method':<28}{'PSNR (dB)':>10}{'SSIM':>8}")
+    methods = [("repeat frame (no FG)", 0), ("naive 50/50 blend", 2),
+               ("interpolator, colour only", 4)]
+    if have_depth:
+        methods.append(("interpolator, with depth", 6))
+    for name, j in methods:
+        print(f"{name:<28}{np.nanmean(r[:, j]):>10.2f}"
+              f"{np.nanmean(r[:, j + 1]):>8.4f}")
+    if have_depth and not np.all(np.isnan(r[:, 8])):
+        print("\naround object edges only (where occlusion happens):")
+        print(f"  colour only  {np.nanmean(r[:, 8]):.2f} dB")
+        print(f"  with depth   {np.nanmean(r[:, 9]):.2f} dB")
+    col = 6 if have_depth else 4
+    worst = np.argsort(np.nan_to_num(r[:, col], nan=99))[:3]
     print("\nworst frames: " + ", ".join(
-        f"{triplets[j][3]} ({r[j, 4]:.1f} dB)" for j in worst))
-    print(f"avg time: {np.mean(times) * 1000:.0f} ms/frame on CPU "
-          f"(the GPU version will be ~100x faster)")
+        f"{triplets[j][3]} ({r[j, col]:.1f} dB)" for j in worst))
+    print(f"avg time: {np.mean(times_c) * 1000:.0f} ms/frame colour only" +
+          (f", {np.mean(times_d) * 1000:.0f} ms/frame with depth"
+           if times_d else "") +
+          " on CPU (the GPU version will be ~100x faster)")
     print(f"comparison sheets in {args.out}/")
 
 
@@ -339,10 +659,14 @@ def main():
             q.add_argument("b")
             q.add_argument("--t", type=float, default=0.5)
             q.add_argument("--out", default="interpolated.png")
+            q.add_argument("--depth-a", help="depth map for a (optional)")
+            q.add_argument("--depth-b", help="depth map for b (optional)")
         else:
             q.add_argument("frames", help="folder of 60fps PNG frames")
             q.add_argument("--out", default="results")
             q.add_argument("--save-every", type=int, default=5)
+            q.add_argument("--no-depth", action="store_true",
+                           help="ignore depth maps even if the clip has them")
 
     args = p.parse_args()
     {"synth": cmd_synth, "interp": cmd_interp, "eval": cmd_eval}[args.cmd](args)
