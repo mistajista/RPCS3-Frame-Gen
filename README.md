@@ -48,3 +48,7 @@ The remaining error sits at the edges of moving objects (occlusion) and around t
 ## Note
 
 This is an independent project and isn't affiliated with or endorsed by the RPCS3 team.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Code that ends up inside an RPCS3 fork falls under RPCS3's GPL-2.0 licence, because that is what the fork inherits.
