@@ -396,6 +396,29 @@ def label(img, text):
     return img
 
 
+def shake_tolerant_psnr(x, ref, max_shift=6.0, margin=6):
+    """PSNR after first lining up the whole frame with the real one.
+
+    On rough ground the game camera bounces, so it does not move evenly
+    between two frames: the real middle frame can sit a pixel or two away
+    from the exact halfway point. No interpolator can know that from the
+    two outer frames, and the viewer can't see it either, yet plain PSNR
+    punishes it heavily on detailed scenes. So we find the small
+    whole-frame offset that lines x up with ref (using the top half,
+    which is scenery rather than the car and HUD), apply it, and score
+    what's left: the errors you'd actually notice."""
+    xg = cv2.cvtColor(x, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    rg = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    h, w = xg.shape
+    (dx, dy), _ = cv2.phaseCorrelate(xg[:h // 2], rg[:h // 2])
+    dx, dy = np.clip([dx, dy], -max_shift, max_shift)
+    m = np.float32([[1, 0, dx], [0, 1, dy]])
+    xs = cv2.warpAffine(x, m, (w, h), flags=cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REPLICATE)
+    return psnr(xs[margin:-margin, margin:-margin],
+                ref[margin:-margin, margin:-margin])
+
+
 def error_map(x, y):
     e = np.abs(x.astype(np.int16) - y.astype(np.int16)).max(axis=2)
     e = np.clip(e * 4, 0, 255).astype(np.uint8)
@@ -570,7 +593,9 @@ def cmd_eval(args):
         times_c.append(time.perf_counter() - t0)
         dbg_c = ip.last_debug
         row = [psnr(a, gt), ssim(a, gt), psnr(blend, gt), ssim(blend, gt),
-               psnr(col, gt), ssim(col, gt), nan, nan, nan, nan]
+               psnr(col, gt), ssim(col, gt), nan, nan, nan, nan,
+               shake_tolerant_psnr(a, gt), shake_tolerant_psnr(blend, gt),
+               shake_tolerant_psnr(col, gt), nan]
         dep, dbg_d = None, None
         if da is not None and db is not None:
             have_depth = True
@@ -579,6 +604,7 @@ def cmd_eval(args):
             times_d.append(time.perf_counter() - t0)
             dbg_d = ip.last_debug
             row[6:8] = [psnr(dep, gt), ssim(dep, gt)]
+            row[13] = shake_tolerant_psnr(dep, gt)
             if dgt is not None:
                 m = edge_mask(dgt)
                 row[8:10] = [psnr_masked(col, gt, m), psnr_masked(dep, gt, m)]
@@ -614,14 +640,16 @@ def cmd_eval(args):
 
     r = np.array(rows, dtype=np.float64)
     print(f"\nscored {len(rows)} generated frames against real frames\n")
-    print(f"{'method':<28}{'PSNR (dB)':>10}{'SSIM':>8}")
-    methods = [("repeat frame (no FG)", 0), ("naive 50/50 blend", 2),
-               ("interpolator, colour only", 4)]
+    print(f"{'method':<28}{'PSNR (dB)':>10}{'SSIM':>8}{'shake-tol. PSNR':>17}")
+    methods = [("repeat frame (no FG)", 0, 10), ("naive 50/50 blend", 2, 11),
+               ("interpolator, colour only", 4, 12)]
     if have_depth:
-        methods.append(("interpolator, with depth", 6))
-    for name, j in methods:
+        methods.append(("interpolator, with depth", 6, 13))
+    for name, j, k in methods:
         print(f"{name:<28}{np.nanmean(r[:, j]):>10.2f}"
-              f"{np.nanmean(r[:, j + 1]):>8.4f}")
+              f"{np.nanmean(r[:, j + 1]):>8.4f}{np.nanmean(r[:, k]):>17.2f}")
+    print("(shake-tolerant PSNR first lines up the whole frame, so uneven "
+          "camera bounce between frames isn't counted as an error)")
     if have_depth and not np.all(np.isnan(r[:, 8])):
         print("\naround object edges only (where occlusion happens):")
         print(f"  colour only  {np.nanmean(r[:, 8]):.2f} dB")
