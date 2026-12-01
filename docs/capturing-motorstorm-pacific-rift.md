@@ -22,32 +22,40 @@ Play a race and watch:
 - **Settings → Video**: Common FPS Values **60**. Set the Base and Output resolution to the RPCS3 window size.
 - Source: **Game Capture** (or Window Capture) of the RPCS3 game window.
 
-Lossless files are huge (several GB per minute), so keep clips short.
-
 ## 3. What to record
 
-Make 15–30 second clips, one file each:
+**Record one or two full laps in a single file**, for example `mspr_lap1.mkv`. That's easier than lining up separate clips, and one lap usually covers everything we want to test anyway.
 
-| File | What | Why |
+While you play (or when you watch it back), **jot down rough times** for the interesting moments. Times as your video player shows them are fine, to the nearest few seconds:
+
+| Moment | Why it's useful | Example note |
 |---|---|---|
-| `mspr_straight.mkv` | Flat-out on a straight | Large, steady motion |
-| `mspr_corners.mkv` | Hard cornering, camera swinging | Fast rotation, background coming into view |
-| `mspr_mud.mkv` | Driving through mud and dust | Particles (the hardest case) |
-| `mspr_water.mkv` | Splashing through water | Particles and transparency |
-| `mspr_crash.mkv` | A crash with debris | Sudden, chaotic motion |
-| `mspr_start.mkv` | Race start with the countdown | HUD changing over a moving scene |
+| Flat-out on a straight | Large, steady motion | `0:20–0:30 straight` |
+| Hard cornering, camera swinging | Fast rotation, background coming into view | `0:45–0:55 hairpin` |
+| Driving through mud and dust | Particles (the hardest case) | `1:10–1:25 mud` |
+| Splashing through water | Particles and transparency | `2:05–2:15 water` |
+| A crash with debris | Sudden, chaotic motion | `2:40 crash` |
+| Race start with the countdown | HUD changing over a moving scene | `0:00–0:10 start` |
+
+If something doesn't come up naturally (say, no crash), don't worry. We can record it later.
+
+**Disk space:** lossless recording is big. Expect roughly **1–3 GB per minute** of video, so a two-lap recording of 4–6 minutes can take 5–20 GB. Check you have the space before you start. You can delete the recording once we've pulled out the sections we need.
 
 ## 4. Turn recordings into test frames and score them
 
-From the `prototype` folder:
+From the `prototype` folder, pull out one section at a time using your notes:
 
 ```
-python extract_frames.py C:\path\to\mspr_mud.mkv --out mspr_mud_clip
-python framegen.py eval mspr_mud_clip --out mspr_mud_results
+python extract_frames.py C:\path\to\mspr_lap1.mkv --start 1:10 --end 1:25 --out mspr_mud
+python framegen.py eval mspr_mud --out mspr_mud_results
 ```
 
-`extract_frames.py` removes repeated frames, splits the clip wherever a frame went missing, and reports the game's actual frame rate. For large windows, add `--scale 0.5` to make experiments faster.
+Repeat with a different `--start`, `--end` and `--out` for each section (`mspr_water`, `mspr_corners` and so on), so each one gets its own scores.
+
+Why sections rather than the whole lap? The extracted frames are full-quality PNG images, which take far more space than the video (several GB per minute of gameplay), and scoring takes a fraction of a second per frame. A 10–20 second section is plenty for a test.
+
+`extract_frames.py` removes repeated frames, splits the section wherever a frame went missing, and reports the game's actual frame rate. For large windows, add `--scale 0.5` to make experiments faster.
 
 ## 5. Share the results
 
-Either connect the project folder in the Claude desktop app (the **+** menu, then **Add folder**) so Claude can read the clips directly, or share the printed scores and a few `compare_*.png` images.
+Either connect the project folder in the Claude desktop app (the **+** menu, then **Add folder**) so Claude can read the clips directly, or share the printed scores (and which section they came from) plus a few `compare_*.png` images.
