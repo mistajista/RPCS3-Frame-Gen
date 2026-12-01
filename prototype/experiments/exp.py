@@ -1,5 +1,5 @@
 import sys, glob, os, time, cv2, numpy as np
-sys.path.insert(0, r"C:\Users\curio\Documents\GitHub\RPCS3-Frame-Gen\prototype")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import framegen as fg
 
 def triplets(root, step=4):
