@@ -18,9 +18,14 @@ Play a race and watch:
 
 ## 2. OBS setup
 
-- **Settings → Output** (Simple mode): set Recording Quality to **"Lossless Quality, Tremendously Large File Size"** and Recording Format to **mkv**. Compression would add its own artifacts and pollute the scores.
-- **Settings → Video**: Common FPS Values **60**. Set the Base and Output resolution to the RPCS3 window size.
-- Source: **Game Capture** (or Window Capture) of the RPCS3 game window.
+- **Settings → Output**: compression would add its own artifacts and pollute the scores, so record losslessly. Recent OBS versions (31 and later) no longer have the Simple-mode "Lossless Quality" option and quietly fall back to normal H.264. Instead, switch Output Mode to **Advanced**, open the **Recording** tab, set Type to **Custom Output (FFmpeg)**, Container Format **matroska**, Video Encoder **utvideo**, Audio Encoder **pcm_s16le**. Expect about 5 GB per minute at 720p.
+- **Settings → Video**: Common FPS Values **60**, Base and Output resolution **1280x720**.
+- Source: **Game Capture** of the RPCS3 game window, resized to fill the 1280x720 canvas (right-click, Transform, Fit to screen, and Scale Filtering **Area**). On a high-resolution or high-DPI screen the windowed game isn't a clean 16:9 size, so **play fullscreen** (Alt+Enter) and use Game Capture's "Capture any fullscreen application" mode.
+- Optional: set hotkeys for Start/Stop Recording (Settings → Hotkeys) so you never have to leave the game.
+
+### Avoid boosting on the main test lap
+
+With the 60fps patch, boosting adds a camera shake that the game doesn't normally have. Shake jumps randomly between frames, so no interpolator can predict it. Record one lap **without boosting** as the clean baseline, and keep a boost lap as a stress test.
 
 ## 3. What to record
 
